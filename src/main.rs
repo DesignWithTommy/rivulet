@@ -14,6 +14,21 @@ struct App {
     only: String,
     torrents: Arc<Mutex<Vec<Handle>>>,
     status: Arc<Mutex<String>>,
+    start_paused: bool,
+    stop_when_done: bool,
+    down_limit: String,
+    up_limit: String,
+    confirm_delete: Option<Handle>,
+}
+
+fn limit(v: &str) -> Option<std::num::NonZeroU32> {
+    v.trim().parse::<f64>().ok().filter(|m| *m > 0.0)
+        .and_then(|m| std::num::NonZeroU32::new((m * 1048576.0).min(u32::MAX as f64) as u32))
+}
+
+fn fmt_bytes(b: u64) -> String {
+    let b = b as f64;
+    if b >= 1073741824.0 { format!("{:.2} GiB", b / 1073741824.0) } else { format!("{:.1} MiB", b / 1048576.0) }
 }
 
 fn default_dir() -> String {
@@ -72,10 +87,30 @@ impl App {
         });
     }
 
+    fn pause(&self, h: Handle) {
+        let (s, st) = (self.session.clone(), self.status.clone());
+        self.rt.spawn(async move { if let Err(e) = s.pause(&h).await { *st.lock().unwrap() = format!("pause error: {e:#}"); } });
+    }
+
+    fn resume(&self, h: Handle) {
+        let (s, st) = (self.session.clone(), self.status.clone());
+        self.rt.spawn(async move { if let Err(e) = s.unpause(&h).await { *st.lock().unwrap() = format!("resume error: {e:#}"); } });
+    }
+
+    /// stop and forget the torrent; delete_files also removes its downloaded data
+    fn remove(&self, h: Handle, delete_files: bool) {
+        let (s, list, st) = (self.session.clone(), self.torrents.clone(), self.status.clone());
+        list.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &h));
+        self.rt.spawn(async move {
+            if let Err(e) = s.delete(h.id().into(), delete_files).await { *st.lock().unwrap() = format!("remove error: {e:#}"); }
+        });
+    }
+
     fn add(&self, src: String) {
         let (session, list, status, out) =
             (self.session.clone(), self.torrents.clone(), self.status.clone(), self.out_dir.clone());
         let filter = self.only.clone();
+        let paused = self.start_paused;
         *status.lock().unwrap() = "adding...".into();
         self.rt.spawn(async move {
             let r: Result<Handle> = async {
@@ -109,7 +144,7 @@ impl App {
                         r.torrent_bytes
                     }
                 };
-                let opts = AddTorrentOptions { overwrite: true, output_folder: Some(dir), only_files, ..Default::default() };
+                let opts = AddTorrentOptions { overwrite: true, output_folder: Some(dir), only_files, paused, ..Default::default() };
                 match session.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await? {
                     AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => Ok(h),
                     AddTorrentResponse::ListOnly(_) => bail!("list only"),
@@ -179,6 +214,25 @@ impl eframe::App for App {
                     let _ = std::process::Command::new("explorer").arg(&self.out_dir).spawn();
                 }
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.start_paused, "Add paused (don't auto-start)");
+                ui.checkbox(&mut self.stop_when_done, "Stop when done (no seeding)");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Limit MiB/s  down:");
+                let d = ui.add(egui::TextEdit::singleline(&mut self.down_limit).hint_text("none").desired_width(50.0));
+                ui.label("up:");
+                let u = ui.add(egui::TextEdit::singleline(&mut self.up_limit).hint_text("none").desired_width(50.0));
+                if d.changed() { self.session.ratelimits.set_download_bps(limit(&self.down_limit)); }
+                if u.changed() { self.session.ratelimits.set_upload_bps(limit(&self.up_limit)); }
+                ui.separator();
+                let all = self.torrents.lock().unwrap().clone();
+                if ui.button("Pause all").clicked() { for h in &all { if !h.is_paused() { self.pause(h.clone()); } } }
+                if ui.button("Resume all").clicked() { for h in &all { if h.is_paused() { self.resume(h.clone()); } } }
+                if ui.button("Clear finished").on_hover_text("remove finished torrents, keep files").clicked() {
+                    for h in all { if h.stats().finished { self.remove(h, false); } }
+                }
+            });
             let st = self.status.lock().unwrap().clone();
             if !st.is_empty() { ui.colored_label(egui::Color32::YELLOW, st); }
             ui.label("Tip: drag .torrent files onto this window.");
@@ -197,23 +251,58 @@ impl eframe::App for App {
                         let _ = std::fs::write(p, format!("peers {} punch {:?} bytes {}\n",
                             s.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0), hp, s.progress_bytes));
                     }
+                    let paused = h.is_paused();
+                    if self.stop_when_done && s.finished && !paused
+                        && matches!(s.state, librqbit::TorrentStatsState::Live) { self.pause(h.clone()); }
                     let name = h.name().unwrap_or_else(|| "(fetching metadata)".into());
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(name).strong());
+                        ui.label(egui::RichText::new(&name).strong());
+                        if paused {
+                            if ui.small_button("Resume").clicked() { self.resume(h.clone()); }
+                        } else if ui.small_button("Stop").clicked() { self.pause(h.clone()); }
                         if ui.small_button("Recheck").clicked() { self.recheck(h.clone()); }
+                        if ui.small_button("Folder").clicked() {
+                            let _ = std::process::Command::new("explorer").arg(h.output_folder()).spawn();
+                        }
+                        if ui.small_button("Copy magnet").clicked() {
+                            ui.ctx().copy_text(format!("magnet:?xt=urn:btih:{}&dn={}", h.info_hash().as_string(),
+                                url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>()));
+                        }
+                        if ui.small_button("Remove").on_hover_text("forget torrent, keep files").clicked() { self.remove(h.clone(), false); }
+                        if ui.small_button("Delete").on_hover_text("remove torrent AND its files").clicked() { self.confirm_delete = Some(h.clone()); }
                     });
                     let checking = matches!(s.state, librqbit::TorrentStatsState::Initializing { .. });
-                    let text = if s.finished { "done".to_string() } else if checking {
+                    let up = s.live.as_ref().map(|l| l.upload_speed.mbps).unwrap_or(0.0);
+                    let eta = s.live.as_ref().and_then(|l| l.time_remaining.as_ref()).map(|t| format!("  ETA {t}")).unwrap_or_default();
+                    let ratio = if s.progress_bytes > 0 { s.uploaded_bytes as f64 / s.progress_bytes as f64 } else { 0.0 };
+                    let text = if let Some(e) = &s.error { format!("error: {e}") } else if checking {
                         format!("checking existing files {:.1}% (peers connect after this)", frac * 100.0)
+                    } else if paused {
+                        format!("{}  {:.1}%  {} / {}", if s.finished { "done (stopped)" } else { "stopped" },
+                            frac * 100.0, fmt_bytes(s.progress_bytes), fmt_bytes(s.total_bytes))
+                    } else if s.finished {
+                        format!("done, seeding  up {up:.2} MiB/s  ratio {ratio:.2}  peers {peers}")
                     } else {
-                        format!("{:.1}%  {:.1}/{:.1} MiB  {speed:.2} MiB/s  peers {peers}  punch {}/{}/{}/{}/{}",
-                            frac * 100.0, s.progress_bytes as f64 / 1048576.0, s.total_bytes as f64 / 1048576.0, hp.0, hp.1, hp.2, hp.3, hp.4)
+                        format!("{:.1}%  {} / {}  down {speed:.2} up {up:.2} MiB/s{eta}  peers {peers}  punch {}/{}/{}/{}/{}",
+                            frac * 100.0, fmt_bytes(s.progress_bytes), fmt_bytes(s.total_bytes), hp.0, hp.1, hp.2, hp.3, hp.4)
                     };
                     ui.add(egui::ProgressBar::new(frac).text(text));
                     ui.add_space(6.0);
                 }
             });
         });
+        if let Some(h) = self.confirm_delete.clone() {
+            let mut keep_open = true;
+            egui::Window::new("Delete torrent and files?").collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                    ui.label(format!("{}\nThis permanently deletes the downloaded files.", h.name().unwrap_or_default()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete files").clicked() { self.remove(h.clone(), true); keep_open = false; }
+                        if ui.button("Cancel").clicked() { keep_open = false; }
+                    });
+                });
+            if !keep_open { self.confirm_delete = None; }
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
@@ -282,12 +371,14 @@ fn main() -> eframe::Result<()> {
     let app = App {
         rt, session, input: String::new(), out_dir, only: String::new(),
         torrents: Arc::new(Mutex::new(restored)), status: Default::default(),
+        start_paused: false, stop_when_done: false, down_limit: String::new(),
+        up_limit: std::env::var("RIVULET_UP_MBPS").unwrap_or_default(), confirm_delete: None,
     };
     if let Some(arg) = std::env::args().nth(1) { app.add(arg); } // "Open with" / file association
     eframe::run_native(
         "Rivulet",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 420.0]).with_drag_and_drop(true).with_icon(icon()),
+            viewport: egui::ViewportBuilder::default().with_inner_size([860.0, 480.0]).with_drag_and_drop(true).with_icon(icon()),
             ..Default::default()
         },
         Box::new(|_| Ok(Box::new(app))),

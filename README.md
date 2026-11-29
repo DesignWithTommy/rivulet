@@ -9,6 +9,9 @@
 ## Use
 - Paste a magnet link or URL and press **Add**, open a `.torrent` file, or drag one onto the window.
 - Each torrent saves into its own folder under the save directory (default `Downloads`).
+- **Add paused** keeps new torrents from auto-starting; **Stop** / **Resume** any torrent; **Pause all** / **Resume all**.
+- **Remove** forgets a torrent (keeps files); **Delete** also removes its files (asks first). **Clear finished** removes done ones.
+- **Stop when done** skips seeding; download/upload limits in MiB/s; per-torrent ETA, up/down speed, ratio, **Folder**, **Copy magnet**.
 - Closing the window stops it; the next start resumes without re-checking files.
 
 ## What's inside
