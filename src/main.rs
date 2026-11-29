@@ -43,8 +43,10 @@ fn check_component(c: &str) -> Result<()> {
         || c.ends_with('.') || c.ends_with(' ');
     let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
+        // COM1-9 / LPT1-9, and the superscript ¹²³ forms Windows also treats as devices
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].chars().count() == 1
+            && stem[3..].chars().all(|d| d.is_ascii_digit() || "¹²³".contains(d)));
     if bad || reserved { bail!("refused: unsafe file name in torrent: {c:?}"); }
     Ok(())
 }
